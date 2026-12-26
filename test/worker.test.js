@@ -78,3 +78,19 @@ test("rate limit per IP", async () => {
   assert.equal(last.result.isError, true);
   assert.match(last.result.content[0].text, /Too many calls|Free limit/);
 });
+
+test("proxy secret forwarded per API when env secret is set", async () => {
+  calls.length = 0;
+  const env = { PROXY_SECRET_IBAN: "test-secret-iban", PROXY_SECRET_VAT: "test-secret-vat" };
+  const res = await handleRpc(
+    { jsonrpc: "2.0", id: 9, method: "tools/call",
+      params: { name: "check_customer_for_invoicing",
+        arguments: { vatCountry: "IT", vatNumber: "00743110157", iban: "IT60X0542811101000000123456" } } },
+    "8.8.4.4", env
+  );
+  assert.ok(!res.result.isError, JSON.stringify(res.result));
+  const vat = calls.find((c) => c.url.includes("vies-vat-cheker"));
+  const iban = calls.find((c) => c.url.includes("iban-validator"));
+  assert.equal(vat.headers["x-rapidapi-proxy-secret"], "test-secret-vat");
+  assert.equal(iban.headers["x-rapidapi-proxy-secret"], "test-secret-iban");
+});

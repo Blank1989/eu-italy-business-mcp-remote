@@ -31,6 +31,21 @@ const LISTINGS = {
   euCompliance: "https://rapidapi.com/bianchiniluka/api/eu-compliance-api",
 };
 
+// Per-API RapidAPI proxy secrets (Worker secrets, never in code). When the
+// matching secret is set here, upstream calls carry X-RapidAPI-Proxy-Secret
+// so they keep working after the backend Worker enforces the same secret
+// (strong RapidAPI protection). Set the secret HERE first, then on the
+// backend: the backend fallback accepts the header, so there is no break.
+const PROXY_SECRET_ENV = {
+  vat: "PROXY_SECRET_VAT",
+  iban: "PROXY_SECRET_IBAN",
+  fiscalCode: "PROXY_SECRET_FISCAL_CODE",
+  workingDays: "PROXY_SECRET_WORKING_DAYS",
+  ipa: "PROXY_SECRET_IPA",
+  fuel: "PROXY_SECRET_FUEL",
+  latePayment: "PROXY_SECRET_LATE_PAYMENT",
+};
+
 const str = (description) => ({ type: "string", description });
 const num = (description) => ({ type: "number", description });
 const int = (description) => ({ type: "integer", description });
@@ -42,15 +57,18 @@ const READ_ONLY = {
   openWorldHint: true,
 };
 
-async function upstream(api, path, query = {}) {
+async function upstream(api, path, query = {}, env) {
   const url = new URL(UPSTREAM[api] + path);
   for (const [k, v] of Object.entries(query)) {
     if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
   }
   let res;
   try {
+    const headers = { "x-rapidapi-user": "eu-italy-business-mcp-remote", accept: "application/json" };
+    const proxySecret = env && env[PROXY_SECRET_ENV[api]];
+    if (proxySecret) headers["x-rapidapi-proxy-secret"] = proxySecret;
     res = await fetch(url, {
-      headers: { "x-rapidapi-user": "eu-italy-business-mcp-remote", accept: "application/json" },
+      headers,
       signal: AbortSignal.timeout(15000),
     });
   } catch (err) {
@@ -94,7 +112,7 @@ export const TOOLS = [
       },
       required: ["vatNumber"],
     },
-    async run(args) {
+    async run(args, env) {
       let { countryCode, vatNumber } = args;
       vatNumber = String(vatNumber).replace(/[\s.-]/g, "").toUpperCase();
       const prefix = vatNumber.match(/^[A-Z]{2}/)?.[0];
@@ -102,7 +120,7 @@ export const TOOLS = [
       if (!countryCode) throw new Error("countryCode is required when vatNumber has no country prefix.");
       countryCode = countryCode.toUpperCase();
       if (!vatNumber.startsWith(countryCode)) vatNumber = countryCode + vatNumber;
-      return withNote("vat", await upstream("vat", "/check", { vat: vatNumber }));
+      return withNote("vat", await upstream("vat", "/check", { vat: vatNumber }, env));
     },
   },
   {
@@ -117,10 +135,10 @@ export const TOOLS = [
       properties: { iban: str("IBAN, spaces allowed, e.g. IT60 X054 2811 1010 0000 0123 456.") },
       required: ["iban"],
     },
-    async run(args) {
+    async run(args, env) {
       return withNote("iban", await upstream("iban", "/parse", {
         iban: String(args.iban).replace(/\s/g, "").toUpperCase(),
-      }));
+      }, env));
     },
   },
   {
@@ -135,10 +153,10 @@ export const TOOLS = [
       properties: { code: str("16-character codice fiscale, e.g. RSSMRA80A01H501U.") },
       required: ["code"],
     },
-    async run(args) {
+    async run(args, env) {
       return withNote("fiscalCode", await upstream("fiscalCode", "/decode", {
         cf: String(args.code).trim().toUpperCase(),
-      }));
+      }, env));
     },
   },
   {
@@ -156,10 +174,10 @@ export const TOOLS = [
       },
       required: ["countryCode", "year"],
     },
-    async run(args) {
+    async run(args, env) {
       return withNote("workingDays", await upstream("workingDays", "/holidays", {
         country: args.countryCode, year: args.year,
-      }));
+      }, env));
     },
   },
   {
@@ -178,10 +196,10 @@ export const TOOLS = [
       },
       required: ["countryCode", "from", "to"],
     },
-    async run(args) {
+    async run(args, env) {
       return withNote("workingDays", await upstream("workingDays", "/workdays", {
         country: args.countryCode, from: args.from, to: args.to,
-      }));
+      }, env));
     },
   },
   {
@@ -204,10 +222,10 @@ export const TOOLS = [
         limit: int("Max candidates to return (1-20, default 5)."),
       },
     },
-    async run(args) {
+    async run(args, env) {
       if (args.officeCode && !args.query && !args.taxCode && !args.ipaCode) {
         return withNote("ipa", await upstream("ipa",
-          `/validate/${encodeURIComponent(String(args.officeCode).trim().toUpperCase())}`));
+          `/validate/${encodeURIComponent(String(args.officeCode).trim().toUpperCase())}`, {}, env));
       }
       const query = { limit: Math.min(args.limit ?? 5, 20) };
       if (args.query) query.q = args.query;
@@ -215,7 +233,7 @@ export const TOOLS = [
       else if (args.ipaCode) query.ipaCode = args.ipaCode;
       else if (args.officeCode) query.officeCode = args.officeCode;
       else throw new Error("Provide one of: query, taxCode, ipaCode, officeCode.");
-      return withNote("ipa", await upstream("ipa", "/search", query));
+      return withNote("ipa", await upstream("ipa", "/search", query, env));
     },
   },
   {
@@ -244,7 +262,7 @@ export const TOOLS = [
         limit: int("Max stations to return (default 5, max 20)."),
       },
     },
-    async run(args) {
+    async run(args, env) {
       const common = {
         fuel: args.fuel,
         self: args.selfServiceOnly === undefined ? undefined : args.selfServiceOnly ? 1 : 0,
@@ -255,12 +273,12 @@ export const TOOLS = [
           lat: args.latitude, lon: args.longitude,
           radius: Math.min(args.radiusKm ?? 10, 50),
           sort: args.sortBy ?? "price", ...common,
-        }));
+        }, env));
       }
       if (args.city || args.province) {
         return withNote("fuel", await upstream("fuel", "/search", {
           city: args.city, province: args.province, ...common,
-        }));
+        }, env));
       }
       throw new Error("Provide latitude+longitude, or city, or province.");
     },
@@ -283,11 +301,11 @@ export const TOOLS = [
       },
       required: ["amount", "dueDate", "paidDate"],
     },
-    async run(args) {
+    async run(args, env) {
       return withNote("latePayment", await upstream("latePayment", "/calculate", {
         amount: args.amount, dueDate: args.dueDate, paidDate: args.paidDate,
         agriFood: args.agriFood ? "true" : undefined,
-      }));
+      }, env));
     },
   },
   {
@@ -306,19 +324,19 @@ export const TOOLS = [
         iban: str("Customer IBAN to validate, spaces allowed."),
       },
     },
-    async run(args) {
+    async run(args, env) {
       const jobs = {};
       if (args.vatNumber) {
         if (!args.vatCountry) throw new Error("vatCountry is required with vatNumber.");
         const cc = String(args.vatCountry).toUpperCase();
         let n = String(args.vatNumber).replace(/[\s.-]/g, "").toUpperCase();
         if (!n.startsWith(cc)) n = cc + n;
-        jobs.vat = upstream("vat", "/check", { vat: n });
+        jobs.vat = upstream("vat", "/check", { vat: n }, env);
       }
       if (args.iban) {
         jobs.iban = upstream("iban", "/parse", {
           iban: String(args.iban).replace(/\s/g, "").toUpperCase(),
-        });
+        }, env);
       }
       if (!Object.keys(jobs).length) throw new Error("Provide vatCountry+vatNumber and/or iban.");
       const settled = await Promise.allSettled(Object.values(jobs));
@@ -376,7 +394,7 @@ function rpcError(id, code, message) {
   return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
-export async function handleRpc(msg, ip) {
+export async function handleRpc(msg, ip, env) {
   const { id, method, params } = msg || {};
   if (typeof method !== "string") return rpcError(id ?? null, -32600, "Invalid request");
   if (method.startsWith("notifications/")) return null;
@@ -407,7 +425,7 @@ export async function handleRpc(msg, ip) {
         return rpcResult(id, { isError: true, content: [{ type: "text", text: limited }] });
       }
       try {
-        const data = await tool.run(params?.arguments ?? {});
+        const data = await tool.run(params?.arguments ?? {}, env);
         return rpcResult(id, {
           content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
           structuredContent: data && typeof data === "object" ? data : { result: data },
@@ -552,12 +570,12 @@ export default {
       if (Array.isArray(msg)) {
         const out = [];
         for (const m of msg) {
-          const r = await handleRpc(m, ip);
+          const r = await handleRpc(m, ip, env);
           if (r) out.push(r);
         }
         return out.length ? json(out) : new Response(null, { status: 202, headers: CORS });
       }
-      const res = await handleRpc(msg, ip);
+      const res = await handleRpc(msg, ip, env);
       if (!res) return new Response(null, { status: 202, headers: CORS });
       return json(res);
     }
