@@ -36,6 +36,19 @@ const LISTINGS = {
 // so they keep working after the backend Worker enforces the same secret
 // (strong RapidAPI protection). Set the secret HERE first, then on the
 // backend: the backend fallback accepts the header, so there is no break.
+// Service bindings to the backend Workers (same account): fetch() to a
+// same-account workers.dev URL is blocked by Cloudflare (error 1042), so
+// upstream calls must go through bindings when available.
+const SERVICE_BINDING = {
+  vat: "SVC_VAT",
+  iban: "SVC_IBAN",
+  fiscalCode: "SVC_FISCAL_CODE",
+  workingDays: "SVC_WORKING_DAYS",
+  ipa: "SVC_IPA",
+  fuel: "SVC_FUEL",
+  latePayment: "SVC_LATE_PAYMENT",
+};
+
 const PROXY_SECRET_ENV = {
   vat: "PROXY_SECRET_VAT",
   iban: "PROXY_SECRET_IBAN",
@@ -67,10 +80,9 @@ async function upstream(api, path, query = {}, env) {
     const headers = { "x-rapidapi-user": "eu-italy-business-mcp-remote", accept: "application/json" };
     const proxySecret = env && env[PROXY_SECRET_ENV[api]];
     if (proxySecret) headers["x-rapidapi-proxy-secret"] = proxySecret;
-    res = await fetch(url, {
-      headers,
-      signal: AbortSignal.timeout(15000),
-    });
+    const init = { headers, signal: AbortSignal.timeout(15000) };
+    const binding = env && env[SERVICE_BINDING[api]];
+    res = binding ? await binding.fetch(url, init) : await fetch(url, init);
   } catch (err) {
     throw new Error(`Upstream service unavailable (${api}): ${err.message}. Try again shortly, or use the API directly: ${LISTINGS[api]}`);
   }

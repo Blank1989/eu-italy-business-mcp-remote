@@ -5,3 +5,33 @@ workers_dev = true
 
 [observability]
 enabled = true
+
+# Service bindings to the backend API Workers (same account). Required:
+# fetch() to same-account workers.dev URLs is blocked (error 1042).
+[[services]]
+binding = "SVC_VAT"
+service = "vies-vat-cheker"
+
+[[services]]
+binding = "SVC_IBAN"
+service = "iban-validator"
+
+[[services]]
+binding = "SVC_FISCAL_CODE"
+service = "cf-decoder"
+
+[[services]]
+binding = "SVC_WORKING_DAYS"
+service = "eu-workdays"
+
+[[services]]
+binding = "SVC_IPA"
+service = "italy-pa-einvoicing-directory-api"
+
+[[services]]
+binding = "SVC_FUEL"
+service = "italy-fuel-prices-api"
+
+[[services]]
+binding = "SVC_LATE_PAYMENT"
+service = "italy-late-payment-interest-api"
