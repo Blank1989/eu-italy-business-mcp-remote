@@ -1,0 +1,1 @@
+{"author":"Luca Bianchini","description":"Free remote MCP server (Streamable HTTP, Cloudflare Workers): nine read-only EU/Italian business checks for AI agents.","license":"MIT","name":"eu-italy-business-mcp-remote","private":true,"scripts":{"deploy":"npx wrangler deploy","dev":"npx wrangler dev","test":"node --test"},"type":"module","version":"1.0.0"}
