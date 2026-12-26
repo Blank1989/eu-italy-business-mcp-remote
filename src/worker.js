@@ -39,25 +39,34 @@ const LISTINGS = {
 // Service bindings to the backend Workers (same account): fetch() to a
 // same-account workers.dev URL is blocked by Cloudflare (error 1042), so
 // upstream calls must go through bindings when available.
+// Alias lists: the live Worker secrets/bindings were created with the short
+// names (PROXY_SECRET_CF, PROXY_SECRET_WORKDAYS, PROXY_SECRET_INTEREST), so
+// accept both spellings instead of forcing a re-paste of every secret.
 const SERVICE_BINDING = {
-  vat: "SVC_VAT",
-  iban: "SVC_IBAN",
-  fiscalCode: "SVC_FISCAL_CODE",
-  workingDays: "SVC_WORKING_DAYS",
-  ipa: "SVC_IPA",
-  fuel: "SVC_FUEL",
-  latePayment: "SVC_LATE_PAYMENT",
+  vat: ["SVC_VAT"],
+  iban: ["SVC_IBAN"],
+  fiscalCode: ["SVC_FISCAL_CODE", "SVC_CF"],
+  workingDays: ["SVC_WORKING_DAYS", "SVC_WORKDAYS"],
+  ipa: ["SVC_IPA", "SVC_FATTURAPA"],
+  fuel: ["SVC_FUEL"],
+  latePayment: ["SVC_LATE_PAYMENT", "SVC_INTEREST"],
 };
 
 const PROXY_SECRET_ENV = {
-  vat: "PROXY_SECRET_VAT",
-  iban: "PROXY_SECRET_IBAN",
-  fiscalCode: "PROXY_SECRET_FISCAL_CODE",
-  workingDays: "PROXY_SECRET_WORKING_DAYS",
-  ipa: "PROXY_SECRET_IPA",
-  fuel: "PROXY_SECRET_FUEL",
-  latePayment: "PROXY_SECRET_LATE_PAYMENT",
+  vat: ["PROXY_SECRET_VAT"],
+  iban: ["PROXY_SECRET_IBAN"],
+  fiscalCode: ["PROXY_SECRET_CF", "PROXY_SECRET_FISCAL_CODE"],
+  workingDays: ["PROXY_SECRET_WORKDAYS", "PROXY_SECRET_WORKING_DAYS"],
+  ipa: ["PROXY_SECRET_IPA"],
+  fuel: ["PROXY_SECRET_FUEL"],
+  latePayment: ["PROXY_SECRET_INTEREST", "PROXY_SECRET_LATE_PAYMENT"],
 };
+
+function envFirst(env, names) {
+  if (!env) return undefined;
+  for (const n of names) if (env[n]) return env[n];
+  return undefined;
+}
 
 const str = (description) => ({ type: "string", description });
 const num = (description) => ({ type: "number", description });
@@ -78,10 +87,10 @@ async function upstream(api, path, query = {}, env) {
   let res;
   try {
     const headers = { "x-rapidapi-user": "eu-italy-business-mcp-remote", accept: "application/json" };
-    const proxySecret = env && env[PROXY_SECRET_ENV[api]];
+    const proxySecret = envFirst(env, PROXY_SECRET_ENV[api]);
     if (proxySecret) headers["x-rapidapi-proxy-secret"] = proxySecret;
     const init = { headers, signal: AbortSignal.timeout(15000) };
-    const binding = env && env[SERVICE_BINDING[api]];
+    const binding = envFirst(env, SERVICE_BINDING[api]);
     res = binding ? await binding.fetch(url, init) : await fetch(url, init);
   } catch (err) {
     throw new Error(`Upstream service unavailable (${api}): ${err.message}. Try again shortly, or use the API directly: ${LISTINGS[api]}`);
@@ -91,6 +100,11 @@ async function upstream(api, path, query = {}, env) {
   try { data = JSON.parse(text); } catch { data = { raw: text.slice(0, 1000) }; }
   if (!res.ok && res.status >= 500) {
     throw new Error(`Upstream service error (${api}, HTTP ${res.status}). Try again shortly, or use the API directly: ${LISTINGS[api]}`);
+  }
+  if (res.status === 401 || res.status === 403) {
+    // Auth failure is our configuration problem, not user input: surface it
+    // as a tool error instead of a fake-success payload.
+    throw new Error(`Upstream authorization error (${api}, HTTP ${res.status}). Use the API directly: ${LISTINGS[api]}`);
   }
   // 4xx bodies carry useful validation detail (e.g. why an IBAN is invalid):
   // return them as data so the model can explain, not as transport errors.

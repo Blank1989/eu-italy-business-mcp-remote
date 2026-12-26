@@ -94,3 +94,24 @@ test("proxy secret forwarded per API when env secret is set", async () => {
   assert.equal(vat.headers["x-rapidapi-proxy-secret"], "test-secret-vat");
   assert.equal(iban.headers["x-rapidapi-proxy-secret"], "test-secret-iban");
 });
+
+test("short secret alias names used on the live Worker are honoured", async () => {
+  const env = {
+    PROXY_SECRET_CF: "s-cf", PROXY_SECRET_WORKDAYS: "s-wd", PROXY_SECRET_INTEREST: "s-int",
+  };
+  const cases = [
+    ["decode_italian_fiscal_code", { code: "RSSMRA80A01H501U" }, "cf-decoder", "s-cf"],
+    ["get_public_holidays", { countryCode: "IT", year: 2026 }, "eu-workdays", "s-wd"],
+    ["calculate_late_payment_interest", { amount: 10000, dueDate: "2026-09-15", paidDate: "2026-10-30" }, "italy-late-payment", "s-int"],
+  ];
+  for (const [name, args, hostPart, secret] of cases) {
+    calls.length = 0;
+    const res = await handleRpc(
+      { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name, arguments: args } },
+      "8.8.8." + Math.floor(Math.random() * 200), env
+    );
+    assert.ok(!res.result.isError, `${name}: ${JSON.stringify(res.result)}`);
+    const c = calls.find((x) => x.url.includes(hostPart));
+    assert.equal(c.headers["x-rapidapi-proxy-secret"], secret, name);
+  }
+});
