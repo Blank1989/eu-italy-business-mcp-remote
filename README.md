@@ -59,3 +59,4 @@ For OpenAI domain verification, set the Worker variable/secret
 `/.well-known/openai-apps-challenge`.
 
 MIT © Luca Bianchini
+
