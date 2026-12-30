@@ -10,16 +10,18 @@ globalThis.fetch = async (url, opts) => {
   });
 };
 
-test("initialize + tools/list expose 9 annotated tools", async () => {
+test("initialize + tools/list expose 10 annotated tools", async () => {
   const init = await handleRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }, "1.2.3.4");
   assert.equal(init.result.serverInfo.name, "eu-italy-business-mcp-remote");
   const list = await handleRpc({ jsonrpc: "2.0", id: 2, method: "tools/list" }, "1.2.3.4");
-  assert.equal(list.result.tools.length, 9);
+  assert.equal(list.result.tools.length, 10);
   for (const t of list.result.tools) {
     assert.ok(t.title, t.name);
     assert.equal(t.annotations.readOnlyHint, true);
     assert.equal(t.annotations.destructiveHint, false);
-    assert.equal(t.annotations.openWorldHint, true);
+    // The professional-invoice tool is a local deterministic calculation.
+    assert.equal(t.annotations.openWorldHint,
+      t.name !== "calculate_italian_professional_invoice", t.name);
   }
 });
 
@@ -56,7 +58,7 @@ test("pages, health, challenge 404, GET /mcp 405", async () => {
     assert.match(await r.text(), /Luca Bianchini|EU &amp; Italy/);
   }
   const h = await worker.fetch(new Request("https://x.dev/health"), {});
-  assert.equal((await h.json()).tools, 9);
+  assert.equal((await h.json()).tools, 10);
   const c = await worker.fetch(new Request("https://x.dev/.well-known/openai-apps-challenge"), {});
   assert.equal(c.status, 404);
   const g = await worker.fetch(new Request("https://x.dev/mcp"), {});
@@ -113,5 +115,69 @@ test("short secret alias names used on the live Worker are honoured", async () =
     assert.ok(!res.result.isError, `${name}: ${JSON.stringify(res.result)}`);
     const c = calls.find((x) => x.url.includes(hostPart));
     assert.equal(c.headers["x-rapidapi-proxy-secret"], secret, name);
+  }
+});
+
+test("calculate_italian_professional_invoice is local and deterministic (no upstream)", async () => {
+  const call = (args, ip) => handleRpc(
+    { jsonrpc: "2.0", id: 11, method: "tools/call",
+      params: { name: "calculate_italian_professional_invoice", arguments: args } }, ip);
+
+  calls.length = 0;
+  // Cassa 4%: VAT base includes fund, withholding base excludes it.
+  let res = await call(
+    { fee: 1000, professionalFundRate: 4, vatRate: 22, withholdingRate: 20 }, "10.0.0.1");
+  assert.ok(!res.result.isError, JSON.stringify(res.result));
+  let data = res.result.structuredContent;
+  assert.equal(data.professionalFund, 40);
+  assert.equal(data.vatBase, 1040);
+  assert.equal(data.vat, 228.8);
+  assert.equal(data.withholdingBase, 1000);
+  assert.equal(data.withholdingTax, 200);
+  assert.equal(data.grossTotal, 1268.8);
+  assert.equal(data.netPayable, 1068.8);
+  assert.match(data._freeRemoteMcp, /italy-professional-invoice-totals-api/);
+  assert.equal(calls.length, 0, "must not call any upstream service");
+
+  // Rivalsa INPS: in both VAT and withholding bases.
+  res = await call({ fee: 1000, inpsRechargeRate: 4, vatRate: 22, withholdingRate: 20 }, "10.0.0.2");
+  data = res.result.structuredContent;
+  assert.equal(data.withholdingBase, 1040);
+  assert.equal(data.withholdingTax, 208);
+  assert.equal(data.netPayable, 1060.8);
+
+  // Forfettario: bollo EUR 2 over EUR 77.47.
+  res = await call({ fee: 100, vatRate: 0, applyWithholding: false }, "10.0.0.3");
+  data = res.result.structuredContent;
+  assert.equal(data.stampDutyRequired, true);
+  assert.equal(data.stampDutyCharged, 2);
+  assert.equal(data.netPayable, 102);
+
+  // Split payment withholds VAT from payable.
+  res = await call(
+    { fee: 1000, vatRate: 22, splitPayment: true, applyWithholding: false }, "10.0.0.4");
+  data = res.result.structuredContent;
+  assert.equal(data.grossTotal, 1220);
+  assert.equal(data.netPayable, 1000);
+
+  // From-net: smallest fee reaching the target.
+  res = await call(
+    { netPayable: 1000, professionalFundRate: 4, vatRate: 22, withholdingRate: 20 }, "10.0.0.5");
+  data = res.result.structuredContent;
+  assert.equal(data.requiredFee, 935.63);
+  assert.equal(data.netPayable, 1000);
+  assert.equal(calls.length, 0, "from-net must also stay local");
+
+  // Validation errors surface as tool errors.
+  for (const [args, ip, pattern] of [
+    [{}, "10.0.0.6", /exactly one of: fee/],
+    [{ fee: 1, netPayable: 1 }, "10.0.0.7", /exactly one of: fee/],
+    [{ fee: 100, professionalFundRate: 4, inpsRechargeRate: 4 }, "10.0.0.8", /either/],
+    [{ fee: -1 }, "10.0.0.9", /fee must be a number/],
+    [{ fee: 100, stampDuty: "maybe" }, "10.0.0.10", /stampDuty must be/],
+  ]) {
+    const r = await call(args, ip);
+    assert.equal(r.result.isError, true, JSON.stringify(args));
+    assert.match(r.result.content[0].text, pattern);
   }
 });

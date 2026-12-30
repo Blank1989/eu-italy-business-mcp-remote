@@ -1,7 +1,7 @@
 # EU & Italy Business Tools — remote MCP server
 
 Free, no-login **remote MCP server** (Streamable HTTP) by Luca Bianchini,
-hosted on Cloudflare Workers. Nine read-only European/Italian business
+hosted on Cloudflare Workers. Ten read-only European/Italian business
 checks for AI agents:
 
 | Tool | What it does |
@@ -14,6 +14,7 @@ checks for AI agents:
 | `find_italian_pa_einvoicing_code` | Codice Univoco Ufficio + PEC for FatturaPA (official IPA directory) |
 | `find_cheapest_fuel_italy` | Cheapest fuel stations in Italy (official MIMIT data, daily) |
 | `calculate_late_payment_interest` | Statutory interest + €40 recovery (D.Lgs. 231/2002) |
+| `calculate_italian_professional_invoice` | Professional invoice totals from a fee, or fee needed for a target net: cassa/rivalsa INPS, IVA, ritenuta, bollo, split payment, netto a pagare (computed locally, deterministic) |
 | `check_customer_for_invoicing` | Combined VIES VAT + IBAN customer check |
 
 ## Connect
@@ -48,7 +49,11 @@ npx wrangler deploy
 ```
 
 Single-file Worker (`src/worker.js`), no dependencies. Each tool calls
-one of the existing API Workers behind the RapidAPI listings.
+one of the existing API Workers behind the RapidAPI listings, except
+`calculate_italian_professional_invoice`, which is a deterministic
+calculation computed locally in the Worker (no upstream call, no
+secret); the same calculation is available as a REST API on RapidAPI
+for higher volumes.
 For OpenAI domain verification, set the Worker variable/secret
 `OPENAI_CHALLENGE_TOKEN`; it is served at
 `/.well-known/openai-apps-challenge`.

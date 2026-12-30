@@ -5,7 +5,7 @@
 // best-effort in-memory (per isolate), plus a global daily cap; the
 // Cloudflare free plan itself is the hard cost ceiling (no overage billing).
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const PROTOCOL = "2025-03-26";
 const RAPIDAPI_PROFILE = "https://rapidapi.com/bianchiniluka";
 const SUPPORT_EMAIL = "bianchini.luka@gmail.com";
@@ -29,6 +29,7 @@ const LISTINGS = {
   fuel: "https://rapidapi.com/bianchiniluka/api/italy-fuel-prices-api",
   latePayment: "https://rapidapi.com/bianchiniluka/api/italy-eu-late-payment-interest-api",
   euCompliance: "https://rapidapi.com/bianchiniluka/api/eu-compliance-api",
+  professionalInvoice: "https://rapidapi.com/bianchiniluka/api/italy-professional-invoice-totals-api",
 };
 
 // Per-API RapidAPI proxy secrets (Worker secrets, never in code). When the
@@ -119,6 +120,102 @@ function withNote(api, data) {
     };
   }
   return data;
+}
+
+// ---- Italian professional invoice totals (deterministic, computed locally) ----
+// Same calculation as the Italy Professional Invoice Totals API worker:
+// no upstream call and no secret needed. Reference calculation only,
+// not tax advice.
+const cents = (eur) => Math.round(eur * 100);
+const eur = (c) => Math.round(c) / 100;
+const pctOf = (baseCents, rate) => Math.round(baseCents * rate / 100);
+const truthy = (v, dflt = false) => v === undefined || v === null ? dflt :
+  typeof v === "boolean" ? v :
+  ["true", "1", "yes", "si", "sì"].includes(String(v).toLowerCase());
+
+function invoiceNum(v, name, { min = 0, max = 1e9, required = false, dflt } = {}) {
+  if (v === undefined || v === null || v === "") {
+    if (required) throw new Error(`${name} is required`);
+    return dflt;
+  }
+  const n = typeof v === "number" ? v : Number(String(v).replace(",", "."));
+  if (!Number.isFinite(n) || n < min || n > max)
+    throw new Error(`${name} must be a number between ${min} and ${max}`);
+  return n;
+}
+
+export function calculateProfessionalInvoice(input = {}) {
+  const fee = invoiceNum(input.fee, "fee", { required: true, max: 10000000 });
+  const vatRate = invoiceNum(input.vatRate, "vatRate", { max: 100, dflt: 22 });
+  const fundRate = invoiceNum(input.professionalFundRate, "professionalFundRate", { max: 20, dflt: 0 });
+  const inpsRate = invoiceNum(input.inpsRechargeRate, "inpsRechargeRate", { max: 20, dflt: 0 });
+  const whRate = invoiceNum(input.withholdingRate, "withholdingRate", { max: 100, dflt: 20 });
+  const expenses = invoiceNum(input.taxableExpenses, "taxableExpenses", { max: 10000000, dflt: 0 });
+  if (fundRate > 0 && inpsRate > 0)
+    throw new Error("Use either professionalFundRate (cassa) or inpsRechargeRate (rivalsa INPS), not both");
+
+  const applyWithholding = truthy(input.applyWithholding, true);
+  const splitPayment = truthy(input.splitPayment, false);
+  const chargeStamp = truthy(input.chargeStampDutyToClient, true);
+  const stampMode = String(input.stampDuty || "auto").toLowerCase();
+  if (!["auto", "true", "false"].includes(stampMode))
+    throw new Error("stampDuty must be auto, true or false");
+
+  const feeC = cents(fee), expC = cents(expenses);
+  const fundC = pctOf(feeC, fundRate);
+  const inpsC = pctOf(feeC, inpsRate);
+  const vatBaseC = feeC + expC + fundC + inpsC;
+  const vatC = pctOf(vatBaseC, vatRate);
+  // Agenzia Entrate: INPS recharge is in the withholding base; the
+  // professional-order fund recharge is not.
+  const whBaseC = feeC + expC + inpsC;
+  const whC = applyWithholding ? pctOf(whBaseC, whRate) : 0;
+  const stampRequired = vatRate === 0 && vatBaseC > 7747;
+  const stampApplies = stampMode === "true" || (stampMode === "auto" && stampRequired);
+  const stampC = stampApplies && chargeStamp ? 200 : 0;
+  const grossC = vatBaseC + vatC + stampC;
+  const splitVatC = splitPayment ? vatC : 0;
+  const netC = grossC - whC - splitVatC;
+
+  return {
+    currency: "EUR",
+    inputs: {
+      fee: eur(feeC), taxableExpenses: eur(expC), vatRate,
+      professionalFundRate: fundRate, inpsRechargeRate: inpsRate,
+      withholdingRate: applyWithholding ? whRate : 0,
+      splitPayment, stampDuty: stampMode, chargeStampDutyToClient: chargeStamp,
+    },
+    professionalFund: eur(fundC),
+    inpsRecharge: eur(inpsC),
+    vatBase: eur(vatBaseC),
+    vat: eur(vatC),
+    withholdingBase: eur(whBaseC),
+    withholdingTax: eur(whC),
+    stampDutyRequired: stampRequired,
+    stampDutyCharged: eur(stampC),
+    grossTotal: eur(grossC),
+    splitPaymentVatWithheldByClient: eur(splitVatC),
+    netPayable: eur(netC),
+    notes: [
+      "Cassa previdenziale and rivalsa INPS are included in the VAT base.",
+      "Rivalsa INPS is included in the withholding base; cassa professionale is not.",
+      "Stamp duty: EUR 2 for VAT-exempt/out-of-scope invoices over EUR 77.47 (check the applicable Natura code).",
+      "Reference calculation only; verify regime, rates and exemptions with your accountant.",
+    ],
+  };
+}
+
+export function professionalInvoiceFromNet(input = {}) {
+  const target = invoiceNum(input.netPayable, "netPayable", { required: true, max: 10000000 });
+  // Binary search on fee cents; the calculation is monotonic in fee.
+  let lo = 0, hi = Math.max(cents(target) * 3, 100000);
+  for (let i = 0; i < 60; i++) {
+    const mid = Math.floor((lo + hi) / 2);
+    const r = calculateProfessionalInvoice({ ...input, fee: eur(mid) });
+    if (cents(r.netPayable) < cents(target)) lo = mid + 1; else hi = mid;
+  }
+  const result = calculateProfessionalInvoice({ ...input, fee: eur(lo) });
+  return { targetNetPayable: target, requiredFee: eur(lo), ...result };
 }
 
 export const TOOLS = [
@@ -335,6 +432,47 @@ export const TOOLS = [
     },
   },
   {
+    name: "calculate_italian_professional_invoice",
+    title: "Italian professional invoice totals (fattura professionista)",
+    description:
+      "Calculate Italian professional invoice totals (totale fattura professionista): fee (compenso), " +
+      "professional fund (cassa previdenziale) or INPS recharge (rivalsa INPS), taxable expenses, VAT (IVA), " +
+      "withholding tax (ritenuta d'acconto), stamp duty (bollo EUR 2), split payment and net payable " +
+      "(netto a pagare). Provide fee for the forward calculation, OR netPayable (target net) to get the " +
+      "requiredFee needed to reach it. Rates are percentages (22 = 22%). Cassa and rivalsa INPS are in the " +
+      "VAT base; rivalsa INPS is also in the withholding base, cassa professionale is not. " +
+      "Deterministic calculation computed locally by this server. Reference calculation only, not tax advice.",
+    // Local deterministic calculation: no external service is reached.
+    annotations: { ...READ_ONLY, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        fee: { type: "number", minimum: 0, maximum: 10000000, description: "Professional fee / compenso in EUR. Provide this OR netPayable, not both." },
+        netPayable: { type: "number", minimum: 0, maximum: 10000000, description: "Target net payable / netto a pagare in EUR; returns the requiredFee. Provide this OR fee, not both." },
+        taxableExpenses: { type: "number", minimum: 0, maximum: 10000000, default: 0, description: "Taxable expenses / spese imponibili in EUR (in VAT and withholding bases)." },
+        vatRate: { type: "number", minimum: 0, maximum: 100, default: 22, description: "VAT rate % (0 for forfettario/VAT-exempt; bollo may then apply)." },
+        professionalFundRate: { type: "number", minimum: 0, maximum: 20, default: 0, description: "Cassa previdenziale rate % of fee (typically 4). Mutually exclusive with inpsRechargeRate." },
+        inpsRechargeRate: { type: "number", minimum: 0, maximum: 20, default: 0, description: "Rivalsa INPS rate % of fee (typically 4, gestione separata). Mutually exclusive with professionalFundRate." },
+        withholdingRate: { type: "number", minimum: 0, maximum: 100, default: 20, description: "Ritenuta d'acconto rate % (typically 20)." },
+        applyWithholding: { type: "boolean", default: true, description: "Apply ritenuta d'acconto (false e.g. forfettario, split-payment PA)." },
+        splitPayment: { type: "boolean", default: false, description: "Split payment: VAT shown but withheld by the client (e.g. PA invoices)." },
+        stampDuty: { type: "string", enum: ["auto", "true", "false"], default: "auto", description: "Bollo mode: auto = EUR 2 when vatRate=0 and VAT base > EUR 77.47." },
+        chargeStampDutyToClient: { type: "boolean", default: true, description: "Charge the EUR 2 bollo to the client when it applies." },
+      },
+    },
+    async run(args) {
+      const hasFee = args.fee !== undefined && args.fee !== null;
+      const hasNet = args.netPayable !== undefined && args.netPayable !== null;
+      if (hasFee === hasNet) {
+        throw new Error("Provide exactly one of: fee (forward calculation) or netPayable (target net, returns requiredFee).");
+      }
+      const result = hasFee
+        ? calculateProfessionalInvoice(args)
+        : professionalInvoiceFromNet(args);
+      return withNote("professionalInvoice", result);
+    },
+  },
+  {
     name: "check_customer_for_invoicing",
     title: "Customer check for invoicing (VAT + IBAN)",
     description:
@@ -431,9 +569,10 @@ export async function handleRpc(msg, ip, env) {
         capabilities: { tools: {} },
         serverInfo: { name: "eu-italy-business-mcp-remote", title: "EU & Italy Business Tools", version: VERSION },
         instructions:
-          "Nine free read-only EU/Italian business checks: VIES VAT validation, IBAN validation, Italian codice fiscale decoding, " +
+          "Ten free read-only EU/Italian business checks: VIES VAT validation, IBAN validation, Italian codice fiscale decoding, " +
           "public holidays and working days (IT/DE/FR/ES), Codice Univoco Ufficio lookup for FatturaPA, cheapest fuel in Italy " +
-          "(official MIMIT data), statutory late-payment interest (D.Lgs. 231/2002), and a combined customer check. " +
+          "(official MIMIT data), statutory late-payment interest (D.Lgs. 231/2002), Italian professional invoice totals " +
+          "(compenso, cassa/rivalsa INPS, IVA, ritenuta, bollo, split payment, netto a pagare), and a combined customer check. " +
           `Free and rate-limited; for higher volumes use the same APIs on RapidAPI: ${RAPIDAPI_PROFILE}`,
       });
     case "ping":
@@ -496,7 +635,7 @@ const TOOL_LIST_HTML = TOOLS.map((t) => `<li><strong>${t.title}</strong> (<code>
 const PAGES = {
   "/": () => page("Remote MCP server", `
     <h1>EU &amp; Italy Business Tools — remote MCP server</h1>
-    <p>Free, no-login MCP server (Streamable HTTP) by Luca Bianchini with nine read-only
+    <p>Free, no-login MCP server (Streamable HTTP) by Luca Bianchini with ten read-only
     European/Italian business checks for AI agents:</p>
     <ul>${TOOL_LIST_HTML}</ul>
     <p>MCP endpoint: <code>POST /mcp</code> on this domain. Add it as a remote/connector
@@ -518,8 +657,9 @@ const PAGES = {
     name or invoice dates/amounts) are forwarded to the corresponding lookup service to
     produce the answer: the official EU VIES system for VAT numbers, the official Italian
     IPA directory for public-administration codes, and official MIMIT open data for fuel
-    prices. Arguments are processed in memory to answer the request and are not stored in
-    a database by this server.</p>
+    prices. The professional-invoice totals calculation runs locally inside this
+    server and is not forwarded anywhere. Arguments are processed in memory to answer
+    the request and are not stored in a database by this server.</p>
     <h2>Technical logs and rate limiting</h2>
     <p>Like any web service, the hosting provider (Cloudflare) processes IP addresses and
     request metadata to deliver responses and protect the service. This server keeps
@@ -545,8 +685,8 @@ const PAGES = {
       <li><strong>Accuracy:</strong> results depend on third-party official sources and may be
       delayed or unavailable (fuel prices, for example, are the previous day's 08:00 prices,
       not real-time). Verify critical data before invoicing, paying or filing.</li>
-      <li><strong>No professional advice:</strong> late-payment interest and tax-code outputs
-      are calculations, not legal or tax advice.</li>
+      <li><strong>No professional advice:</strong> late-payment interest, professional-invoice
+      totals and tax-code outputs are calculations, not legal or tax advice.</li>
       <li><strong>Acceptable use:</strong> no scraping at scale, no attempts to bypass rate
       limits, no unlawful use. Access may be restricted to protect the service.</li>
       <li><strong>Availability:</strong> best effort only; the service may pause when free
